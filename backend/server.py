@@ -1,75 +1,392 @@
-from fastapi import FastAPI, APIRouter
-from dotenv import load_dotenv
-from starlette.middleware.cors import CORSMiddleware
+from fastapi import FastAPI, Depends, HTTPException, status, Query
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.security import HTTPBearer
+from fastapi.responses import StreamingResponse
+from jose import jwt, JWTError
 from motor.motor_asyncio import AsyncIOMotorClient
+from pydantic import BaseModel, EmailStr
+from typing import List, Optional
+from datetime import datetime, timezone
 import os
-import logging
-from pathlib import Path
-from pydantic import BaseModel, Field
-from typing import List
+import io
+import csv
 import uuid
-from datetime import datetime
+from dotenv import load_dotenv
 
+load_dotenv()
 
-ROOT_DIR = Path(__file__).parent
-load_dotenv(ROOT_DIR / '.env')
+app = FastAPI(title="Employee Attendance Tracking API")
 
-# MongoDB connection
-mongo_url = os.environ['MONGO_URL']
-client = AsyncIOMotorClient(mongo_url)
-db = client[os.environ['DB_NAME']]
-
-# Create the main app without a prefix
-app = FastAPI()
-
-# Create a router with the /api prefix
-api_router = APIRouter(prefix="/api")
-
-
-# Define Models
-class StatusCheck(BaseModel):
-    id: str = Field(default_factory=lambda: str(uuid.uuid4()))
-    client_name: str
-    timestamp: datetime = Field(default_factory=datetime.utcnow)
-
-class StatusCheckCreate(BaseModel):
-    client_name: str
-
-# Add your routes to the router instead of directly to app
-@api_router.get("/")
-async def root():
-    return {"message": "Hello World"}
-
-@api_router.post("/status", response_model=StatusCheck)
-async def create_status_check(input: StatusCheckCreate):
-    status_dict = input.dict()
-    status_obj = StatusCheck(**status_dict)
-    _ = await db.status_checks.insert_one(status_obj.dict())
-    return status_obj
-
-@api_router.get("/status", response_model=List[StatusCheck])
-async def get_status_checks():
-    status_checks = await db.status_checks.find().to_list(1000)
-    return [StatusCheck(**status_check) for status_check in status_checks]
-
-# Include the router in the main app
-app.include_router(api_router)
-
+# CORS middleware
 app.add_middleware(
     CORSMiddleware,
-    allow_credentials=True,
     allow_origins=["*"],
+    allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
-# Configure logging
-logging.basicConfig(
-    level=logging.INFO,
-    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
-)
-logger = logging.getLogger(__name__)
+# Database connection
+MONGO_URL = os.getenv("MONGO_URL")
+DB_NAME = os.getenv("DB_NAME", "attendance_db")
+client = AsyncIOMotorClient(MONGO_URL)
+db = client[DB_NAME]
 
-@app.on_event("shutdown")
-async def shutdown_db_client():
-    client.close()
+# Supabase configuration
+SUPABASE_JWT_SECRET = os.getenv("SUPABASE_JWT_SECRET")
+SUPABASE_URL = os.getenv("SUPABASE_URL")
+
+# Security
+security = HTTPBearer()
+
+# Admin email
+ADMIN_EMAIL = "sanahdigitztech@gmail.com"
+
+# Pydantic models
+class User(BaseModel):
+    id: str
+    email: str
+    role: str
+    name: Optional[str] = None
+
+class Employee(BaseModel):
+    id: str
+    email: str
+    name: str
+    role: str = "employee"
+    created_at: datetime
+    created_by: str
+
+class AttendanceRecord(BaseModel):
+    id: str
+    user_id: str
+    user_email: str
+    user_name: str
+    action: str  # "check_in" or "check_out"
+    timestamp: datetime
+    date: str  # YYYY-MM-DD format
+
+class AttendanceStatus(BaseModel):
+    user_id: str
+    status: str  # "checked_in", "checked_out", "not_checked_in"
+    last_action: Optional[str] = None
+    last_timestamp: Optional[datetime] = None
+    total_hours_today: float = 0.0
+
+class CreateEmployeeRequest(BaseModel):
+    email: EmailStr
+    name: str
+
+# Auth middleware
+async def verify_jwt(credentials: HTTPBearer = Depends(security)):
+    token = credentials.credentials
+    try:
+        payload = jwt.decode(
+            token,
+            SUPABASE_JWT_SECRET,
+            algorithms=["HS256"],
+            audience="authenticated",
+        )
+        
+        user_id = payload.get("sub")
+        email = payload.get("email")
+        user_metadata = payload.get("user_metadata", {})
+        
+        # Determine role
+        role = "admin" if email == ADMIN_EMAIL else "employee"
+        
+        return User(id=user_id, email=email, role=role, name=user_metadata.get("name", ""))
+    except JWTError as e:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid authentication credentials",
+        )
+
+async def require_admin(current_user: User = Depends(verify_jwt)):
+    if current_user.role != "admin":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Admin access required",
+        )
+    return current_user
+
+# API Endpoints
+
+@app.get("/api/health")
+async def health_check():
+    """Health check endpoint"""
+    return {"status": "healthy", "service": "attendance-api"}
+
+@app.get("/api/me")
+async def get_current_user(current_user: User = Depends(verify_jwt)):
+    """Get current user information"""
+    return current_user
+
+@app.post("/api/check-in")
+async def check_in(current_user: User = Depends(verify_jwt)):
+    """Employee check-in"""
+    now = datetime.now(timezone.utc)
+    today = now.strftime("%Y-%m-%d")
+    
+    # Check if already checked in today
+    existing_record = await db.attendance.find_one({
+        "user_id": current_user.id,
+        "date": today,
+        "action": "check_in"
+    }, sort=[("timestamp", -1)])
+    
+    if existing_record:
+        # Check if there's a check_out after this check_in
+        checkout_record = await db.attendance.find_one({
+            "user_id": current_user.id,
+            "date": today,
+            "action": "check_out",
+            "timestamp": {"$gt": existing_record["timestamp"]}
+        })
+        
+        if not checkout_record:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Already checked in today. Please check out first."
+            )
+    
+    # Create check-in record
+    record = AttendanceRecord(
+        id=str(uuid.uuid4()),
+        user_id=current_user.id,
+        user_email=current_user.email,
+        user_name=current_user.name or current_user.email.split("@")[0],
+        action="check_in",
+        timestamp=now,
+        date=today
+    )
+    
+    await db.attendance.insert_one(record.model_dump())
+    
+    return {"message": "Checked in successfully", "timestamp": now}
+
+@app.post("/api/check-out")
+async def check_out(current_user: User = Depends(verify_jwt)):
+    """Employee check-out"""
+    now = datetime.now(timezone.utc)
+    today = now.strftime("%Y-%m-%d")
+    
+    # Check if checked in today
+    checkin_record = await db.attendance.find_one({
+        "user_id": current_user.id,
+        "date": today,
+        "action": "check_in"
+    }, sort=[("timestamp", -1)])
+    
+    if not checkin_record:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="You must check in first before checking out."
+        )
+    
+    # Check if already checked out after last check-in
+    checkout_record = await db.attendance.find_one({
+        "user_id": current_user.id,
+        "date": today,
+        "action": "check_out",
+        "timestamp": {"$gt": checkin_record["timestamp"]}
+    })
+    
+    if checkout_record:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Already checked out today."
+        )
+    
+    # Create check-out record
+    record = AttendanceRecord(
+        id=str(uuid.uuid4()),
+        user_id=current_user.id,
+        user_email=current_user.email,
+        user_name=current_user.name or current_user.email.split("@")[0],
+        action="check_out",
+        timestamp=now,
+        date=today
+    )
+    
+    await db.attendance.insert_one(record.model_dump())
+    
+    return {"message": "Checked out successfully", "timestamp": now}
+
+@app.get("/api/attendance/status")
+async def get_attendance_status(current_user: User = Depends(verify_jwt)):
+    """Get current attendance status for employee"""
+    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    
+    # Get last action today
+    last_record = await db.attendance.find_one({
+        "user_id": current_user.id,
+        "date": today
+    }, sort=[("timestamp", -1)])
+    
+    if not last_record:
+        return AttendanceStatus(
+            user_id=current_user.id,
+            status="not_checked_in"
+        )
+    
+    # Calculate total hours if checked out
+    total_hours = 0.0
+    if last_record["action"] == "check_out":
+        # Get all records for today
+        records = await db.attendance.find({
+            "user_id": current_user.id,
+            "date": today
+        }).sort("timestamp", 1).to_list(None)
+        
+        # Calculate total hours from check-in/check-out pairs
+        for i in range(0, len(records) - 1, 2):
+            if (i + 1 < len(records) and 
+                records[i]["action"] == "check_in" and 
+                records[i + 1]["action"] == "check_out"):
+                
+                checkin_time = records[i]["timestamp"]
+                checkout_time = records[i + 1]["timestamp"]
+                duration = (checkout_time - checkin_time).total_seconds() / 3600
+                total_hours += duration
+    
+    status = "checked_in" if last_record["action"] == "check_in" else "checked_out"
+    
+    return AttendanceStatus(
+        user_id=current_user.id,
+        status=status,
+        last_action=last_record["action"],
+        last_timestamp=last_record["timestamp"],
+        total_hours_today=round(total_hours, 2)
+    )
+
+@app.get("/api/attendance/my-records")
+async def get_my_attendance_records(
+    current_user: User = Depends(verify_jwt),
+    limit: int = Query(50, ge=1, le=100)
+):
+    """Get employee's own attendance records"""
+    records = await db.attendance.find({
+        "user_id": current_user.id
+    }).sort("timestamp", -1).limit(limit).to_list(None)
+    
+    return records
+
+# Admin endpoints
+@app.post("/api/admin/employees")
+async def create_employee(
+    employee_data: CreateEmployeeRequest,
+    admin_user: User = Depends(require_admin)
+):
+    """Admin: Create a new employee"""
+    # Check if employee already exists
+    existing = await db.employees.find_one({"email": employee_data.email})
+    if existing:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Employee with this email already exists"
+        )
+    
+    employee = Employee(
+        id=str(uuid.uuid4()),
+        email=employee_data.email,
+        name=employee_data.name,
+        created_at=datetime.now(timezone.utc),
+        created_by=admin_user.id
+    )
+    
+    await db.employees.insert_one(employee.model_dump())
+    
+    return {"message": "Employee created successfully", "employee": employee}
+
+@app.get("/api/admin/employees")
+async def get_all_employees(admin_user: User = Depends(require_admin)):
+    """Admin: Get all employees"""
+    employees = await db.employees.find().to_list(None)
+    return employees
+
+@app.get("/api/admin/attendance")
+async def get_all_attendance(
+    admin_user: User = Depends(require_admin),
+    date: Optional[str] = Query(None, description="Filter by date (YYYY-MM-DD)"),
+    limit: int = Query(100, ge=1, le=500)
+):
+    """Admin: Get all attendance records"""
+    query = {}
+    if date:
+        query["date"] = date
+    
+    records = await db.attendance.find(query).sort("timestamp", -1).limit(limit).to_list(None)
+    return records
+
+@app.get("/api/admin/attendance/export")
+async def export_attendance_csv(
+    admin_user: User = Depends(require_admin),
+    date: Optional[str] = Query(None, description="Filter by date (YYYY-MM-DD)")
+):
+    """Admin: Export attendance records as CSV"""
+    query = {}
+    if date:
+        query["date"] = date
+    
+    records = await db.attendance.find(query).sort("timestamp", -1).to_list(None)
+    
+    # Create CSV content
+    output = io.StringIO()
+    fieldnames = ["Date", "Employee Name", "Email", "Action", "Timestamp"]
+    writer = csv.DictWriter(output, fieldnames=fieldnames)
+    
+    writer.writeheader()
+    for record in records:
+        writer.writerow({
+            "Date": record["date"],
+            "Employee Name": record["user_name"],
+            "Email": record["user_email"],
+            "Action": record["action"].replace("_", " ").title(),
+            "Timestamp": record["timestamp"].strftime("%Y-%m-%d %H:%M:%S UTC")
+        })
+    
+    # Create response
+    output.seek(0)
+    filename = f"attendance_report_{date or 'all'}.csv"
+    
+    return StreamingResponse(
+        io.BytesIO(output.getvalue().encode()),
+        media_type="text/csv",
+        headers={"Content-Disposition": f"attachment; filename={filename}"}
+    )
+
+@app.get("/api/admin/dashboard")
+async def get_admin_dashboard(admin_user: User = Depends(require_admin)):
+    """Admin: Get dashboard statistics"""
+    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    
+    # Get today's attendance
+    today_records = await db.attendance.find({"date": today}).to_list(None)
+    
+    # Count unique employees who attended today
+    employees_today = len(set(record["user_id"] for record in today_records))
+    
+    # Count total employees
+    total_employees = await db.employees.count_documents({})
+    
+    # Get currently checked in employees
+    checked_in_users = set()
+    for record in today_records:
+        if record["action"] == "check_in":
+            checked_in_users.add(record["user_id"])
+        elif record["action"] == "check_out" and record["user_id"] in checked_in_users:
+            checked_in_users.remove(record["user_id"])
+    
+    currently_checked_in = len(checked_in_users)
+    
+    return {
+        "total_employees": total_employees,
+        "employees_today": employees_today,
+        "currently_checked_in": currently_checked_in,
+        "attendance_rate": round((employees_today / max(total_employees, 1)) * 100, 1)
+    }
+
+if __name__ == "__main__":
+    import uvicorn
+    uvicorn.run(app, host="0.0.0.0", port=8001)
