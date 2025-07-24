@@ -803,8 +803,11 @@ function AdminDashboard({ token }) {
           <div className="bg-white shadow overflow-hidden sm:rounded-lg">
             <div className="px-4 py-5 sm:px-6">
               <h3 className="text-lg leading-6 font-medium text-gray-900">
-                Attendance Records {selectedDate && `for ${selectedDate}`}
+                Employee Attendance Records {selectedDate && `for ${selectedDate}`}
               </h3>
+              <p className="mt-1 text-sm text-gray-500">
+                View all employee check-in and check-out times. Click Export CSV to download full report.
+              </p>
             </div>
             <div className="border-t border-gray-200">
               <div className="overflow-x-auto">
@@ -812,50 +815,97 @@ function AdminDashboard({ token }) {
                   <thead className="bg-gray-50">
                     <tr>
                       <th className="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">
-                        Employee
+                        👤 Employee Name
                       </th>
                       <th className="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">
-                        Email
+                        📧 Email
                       </th>
                       <th className="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">
-                        Action
+                        🔔 Action
                       </th>
                       <th className="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">
-                        Date
+                        📅 Date
                       </th>
                       <th className="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">
-                        Time
+                        ⏰ Time
                       </th>
                     </tr>
                   </thead>
                   <tbody className="bg-white divide-y divide-gray-200">
-                    {attendance.map((record, index) => (
-                      <tr key={index}>
-                        <td className="px-6 py-4 whitespace-nowrap text-sm font-medium text-gray-900">
-                          {record.user_name}
-                        </td>
-                        <td className="px-6 py-4 whitespace-nowrap text-sm text-gray-900">
-                          {record.user_email}
-                        </td>
-                        <td className="px-6 py-4 whitespace-nowrap">
-                          <span className={`inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium ${
-                            record.action === 'check_in' ? 'bg-green-100 text-green-800' : 'bg-red-100 text-red-800'
-                          }`}>
-                            {record.action === 'check_in' ? 'Check In' : 'Check Out'}
-                          </span>
-                        </td>
-                        <td className="px-6 py-4 whitespace-nowrap text-sm text-gray-900">
-                          {record.date}
-                        </td>
-                        <td className="px-6 py-4 whitespace-nowrap text-sm text-gray-900">
-                          {new Date(record.timestamp).toLocaleTimeString()}
+                    {attendance.length === 0 ? (
+                      <tr>
+                        <td colSpan="5" className="px-6 py-4 text-center text-sm text-gray-500">
+                          No attendance records found for the selected date.
                         </td>
                       </tr>
-                    ))}
+                    ) : (
+                      attendance.map((record, index) => (
+                        <tr key={index} className={index % 2 === 0 ? 'bg-white' : 'bg-gray-50'}>
+                          <td className="px-6 py-4 whitespace-nowrap text-sm font-medium text-gray-900">
+                            <div className="flex items-center">
+                              <div className="flex-shrink-0 h-8 w-8 bg-blue-500 rounded-full flex items-center justify-center">
+                                <span className="text-xs font-medium text-white">
+                                  {record.user_name?.charAt(0)?.toUpperCase() || '?'}
+                                </span>
+                              </div>
+                              <div className="ml-3">
+                                <div className="text-sm font-medium text-gray-900">
+                                  {record.user_name || 'Unknown'}
+                                </div>
+                              </div>
+                            </div>
+                          </td>
+                          <td className="px-6 py-4 whitespace-nowrap text-sm text-gray-500">
+                            {record.user_email}
+                          </td>
+                          <td className="px-6 py-4 whitespace-nowrap">
+                            <span className={`inline-flex items-center px-3 py-1 rounded-full text-xs font-medium ${
+                              record.action === 'check_in' 
+                                ? 'bg-green-100 text-green-800 border border-green-200' 
+                                : 'bg-red-100 text-red-800 border border-red-200'
+                            }`}>
+                              {record.action === 'check_in' ? '🟢 Check In' : '🔴 Check Out'}
+                            </span>
+                          </td>
+                          <td className="px-6 py-4 whitespace-nowrap text-sm text-gray-900 font-medium">
+                            {new Date(record.date).toLocaleDateString('en-US', { 
+                              weekday: 'short', 
+                              month: 'short', 
+                              day: 'numeric' 
+                            })}
+                          </td>
+                          <td className="px-6 py-4 whitespace-nowrap text-sm text-gray-900 font-mono">
+                            <div className="bg-gray-100 px-2 py-1 rounded text-center">
+                              {new Date(record.timestamp).toLocaleTimeString('en-US', {
+                                hour: '2-digit',
+                                minute: '2-digit',
+                                second: '2-digit',
+                                hour12: true
+                              })}
+                            </div>
+                          </td>
+                        </tr>
+                      ))
+                    )}
                   </tbody>
                 </table>
               </div>
             </div>
+            
+            {/* Summary Statistics */}
+            {attendance.length > 0 && (
+              <div className="bg-gray-50 px-4 py-3 border-t">
+                <div className="flex justify-between items-center text-sm text-gray-600">
+                  <span>
+                    📊 Showing {attendance.length} attendance record{attendance.length !== 1 ? 's' : ''}
+                    {selectedDate && ` for ${new Date(selectedDate).toLocaleDateString()}`}
+                  </span>
+                  <span>
+                    👥 {new Set(attendance.map(r => r.user_email)).size} unique employee{new Set(attendance.map(r => r.user_email)).size !== 1 ? 's' : ''}
+                  </span>
+                </div>
+              </div>
+            )}
           </div>
         </div>
       )}
