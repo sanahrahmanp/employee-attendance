@@ -2,15 +2,16 @@ from fastapi import FastAPI, Depends, HTTPException, status, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import HTTPBearer
 from fastapi.responses import StreamingResponse
-from jose import jwt, JWTError
 from motor.motor_asyncio import AsyncIOMotorClient
 from pydantic import BaseModel, EmailStr
+from passlib.context import CryptContext
+from datetime import datetime, timezone, timedelta
 from typing import List, Optional
-from datetime import datetime, timezone
 import os
 import io
 import csv
 import uuid
+import jwt
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -32,17 +33,25 @@ DB_NAME = os.getenv("DB_NAME", "attendance_db")
 client = AsyncIOMotorClient(MONGO_URL)
 db = client[DB_NAME]
 
-# Supabase configuration
-SUPABASE_JWT_SECRET = os.getenv("SUPABASE_JWT_SECRET")
-SUPABASE_URL = os.getenv("SUPABASE_URL")
-
 # Security
 security = HTTPBearer()
+pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
+JWT_SECRET = "your-super-secret-jwt-key-change-in-production"
+JWT_ALGORITHM = "HS256"
 
 # Admin email
 ADMIN_EMAIL = "sanahdigitztech@gmail.com"
 
 # Pydantic models
+class UserSignup(BaseModel):
+    email: EmailStr
+    password: str
+    name: Optional[str] = None
+
+class UserLogin(BaseModel):
+    email: EmailStr
+    password: str
+
 class User(BaseModel):
     id: str
     email: str
@@ -77,32 +86,61 @@ class CreateEmployeeRequest(BaseModel):
     email: EmailStr
     name: str
 
+class TokenResponse(BaseModel):
+    access_token: str
+    token_type: str
+    user: User
+
+# Helper functions
+def hash_password(password: str) -> str:
+    return pwd_context.hash(password)
+
+def verify_password(plain_password: str, hashed_password: str) -> bool:
+    return pwd_context.verify(plain_password, hashed_password)
+
+def create_access_token(data: dict) -> str:
+    to_encode = data.copy()
+    expire = datetime.utcnow() + timedelta(hours=24)
+    to_encode.update({"exp": expire})
+    encoded_jwt = jwt.encode(to_encode, JWT_SECRET, algorithm=JWT_ALGORITHM)
+    return encoded_jwt
+
 # Auth middleware
-async def verify_jwt(credentials: HTTPBearer = Depends(security)):
+async def get_current_user(credentials: HTTPBearer = Depends(security)) -> User:
     token = credentials.credentials
     try:
-        payload = jwt.decode(
-            token,
-            SUPABASE_JWT_SECRET,
-            algorithms=["HS256"],
-            audience="authenticated",
-        )
-        
+        payload = jwt.decode(token, JWT_SECRET, algorithms=[JWT_ALGORITHM])
         user_id = payload.get("sub")
         email = payload.get("email")
-        user_metadata = payload.get("user_metadata", {})
         
-        # Determine role
-        role = "admin" if email == ADMIN_EMAIL else "employee"
+        if user_id is None or email is None:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Invalid authentication credentials",
+            )
         
-        return User(id=user_id, email=email, role=role, name=user_metadata.get("name", ""))
-    except JWTError as e:
+        # Get user from database
+        user_doc = await db.users.find_one({"id": user_id})
+        if not user_doc:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="User not found",
+            )
+        
+        return User(**user_doc)
+        
+    except jwt.ExpiredSignatureError:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Token expired",
+        )
+    except jwt.JWTError:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid authentication credentials",
         )
 
-async def require_admin(current_user: User = Depends(verify_jwt)):
+async def require_admin(current_user: User = Depends(get_current_user)):
     if current_user.role != "admin":
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
@@ -117,13 +155,85 @@ async def health_check():
     """Health check endpoint"""
     return {"status": "healthy", "service": "attendance-api"}
 
+@app.post("/api/auth/signup", response_model=TokenResponse)
+async def signup(user_data: UserSignup):
+    """User signup"""
+    # Check if user already exists
+    existing_user = await db.users.find_one({"email": user_data.email})
+    if existing_user:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Email already registered"
+        )
+    
+    # Determine role
+    role = "admin" if user_data.email == ADMIN_EMAIL else "employee"
+    
+    # Create user
+    user_id = str(uuid.uuid4())
+    hashed_password = hash_password(user_data.password)
+    
+    user_doc = {
+        "id": user_id,
+        "email": user_data.email,
+        "name": user_data.name or user_data.email.split("@")[0],
+        "role": role,
+        "password_hash": hashed_password,
+        "created_at": datetime.utcnow()
+    }
+    
+    await db.users.insert_one(user_doc)
+    
+    # Create access token
+    access_token = create_access_token({"sub": user_id, "email": user_data.email})
+    
+    user = User(
+        id=user_id,
+        email=user_data.email,
+        name=user_data.name or user_data.email.split("@")[0],
+        role=role
+    )
+    
+    return TokenResponse(
+        access_token=access_token,
+        token_type="bearer",
+        user=user
+    )
+
+@app.post("/api/auth/login", response_model=TokenResponse)
+async def login(user_data: UserLogin):
+    """User login"""
+    # Find user
+    user_doc = await db.users.find_one({"email": user_data.email})
+    if not user_doc or not verify_password(user_data.password, user_doc["password_hash"]):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Incorrect email or password"
+        )
+    
+    # Create access token
+    access_token = create_access_token({"sub": user_doc["id"], "email": user_doc["email"]})
+    
+    user = User(
+        id=user_doc["id"],
+        email=user_doc["email"],
+        name=user_doc["name"],
+        role=user_doc["role"]
+    )
+    
+    return TokenResponse(
+        access_token=access_token,
+        token_type="bearer",
+        user=user
+    )
+
 @app.get("/api/me")
-async def get_current_user(current_user: User = Depends(verify_jwt)):
+async def get_current_user_info(current_user: User = Depends(get_current_user)):
     """Get current user information"""
     return current_user
 
 @app.post("/api/check-in")
-async def check_in(current_user: User = Depends(verify_jwt)):
+async def check_in(current_user: User = Depends(get_current_user)):
     """Employee check-in"""
     now = datetime.now(timezone.utc)
     today = now.strftime("%Y-%m-%d")
@@ -166,7 +276,7 @@ async def check_in(current_user: User = Depends(verify_jwt)):
     return {"message": "Checked in successfully", "timestamp": now}
 
 @app.post("/api/check-out")
-async def check_out(current_user: User = Depends(verify_jwt)):
+async def check_out(current_user: User = Depends(get_current_user)):
     """Employee check-out"""
     now = datetime.now(timezone.utc)
     today = now.strftime("%Y-%m-%d")
@@ -214,7 +324,7 @@ async def check_out(current_user: User = Depends(verify_jwt)):
     return {"message": "Checked out successfully", "timestamp": now}
 
 @app.get("/api/attendance/status")
-async def get_attendance_status(current_user: User = Depends(verify_jwt)):
+async def get_attendance_status(current_user: User = Depends(get_current_user)):
     """Get current attendance status for employee"""
     today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     
@@ -262,7 +372,7 @@ async def get_attendance_status(current_user: User = Depends(verify_jwt)):
 
 @app.get("/api/attendance/my-records")
 async def get_my_attendance_records(
-    current_user: User = Depends(verify_jwt),
+    current_user: User = Depends(get_current_user),
     limit: int = Query(50, ge=1, le=100)
 ):
     """Get employee's own attendance records"""
@@ -367,8 +477,8 @@ async def get_admin_dashboard(admin_user: User = Depends(require_admin)):
     # Count unique employees who attended today
     employees_today = len(set(record["user_id"] for record in today_records))
     
-    # Count total employees
-    total_employees = await db.employees.count_documents({})
+    # Count total employees (registered users)
+    total_employees = await db.users.count_documents({"role": "employee"})
     
     # Get currently checked in employees
     checked_in_users = set()

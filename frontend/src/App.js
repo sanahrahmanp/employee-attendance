@@ -1,13 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { createClient } from '@supabase/supabase-js';
-import { Auth } from '@supabase/auth-ui-react';
-import { ThemeSupa } from '@supabase/auth-ui-shared';
 import './App.css';
-
-// Initialize Supabase
-const supabaseUrl = process.env.REACT_APP_SUPABASE_URL;
-const supabaseAnonKey = process.env.REACT_APP_SUPABASE_ANON_KEY;
-const supabase = createClient(supabaseUrl, supabaseAnonKey);
 
 // API base URL
 const API_URL = process.env.REACT_APP_BACKEND_URL;
@@ -16,46 +8,51 @@ const API_URL = process.env.REACT_APP_BACKEND_URL;
 const ADMIN_EMAIL = 'sanahdigitztech@gmail.com';
 
 function App() {
-  const [session, setSession] = useState(null);
-  const [loading, setLoading] = useState(true);
   const [user, setUser] = useState(null);
+  const [loading, setLoading] = useState(true);
+  const [token, setToken] = useState(localStorage.getItem('token'));
 
   useEffect(() => {
-    // Get initial session
-    supabase.auth.getSession().then(({ data: { session } }) => {
-      setSession(session);
-      setLoading(false);
-    });
-
-    // Listen for auth changes
-    const { data: { subscription } } = supabase.auth.onAuthStateChange((_event, session) => {
-      setSession(session);
-      setLoading(false);
-    });
-
-    return () => subscription.unsubscribe();
-  }, []);
-
-  useEffect(() => {
-    if (session) {
+    if (token) {
       fetchUserData();
+    } else {
+      setLoading(false);
     }
-  }, [session]);
+  }, [token]);
 
   const fetchUserData = async () => {
     try {
       const response = await fetch(`${API_URL}/api/me`, {
         headers: {
-          'Authorization': `Bearer ${session.access_token}`,
+          'Authorization': `Bearer ${token}`,
         },
       });
       if (response.ok) {
         const userData = await response.json();
         setUser(userData);
+      } else {
+        // Token is invalid, remove it
+        localStorage.removeItem('token');
+        setToken(null);
       }
     } catch (error) {
       console.error('Error fetching user data:', error);
+      localStorage.removeItem('token');
+      setToken(null);
     }
+    setLoading(false);
+  };
+
+  const handleAuthSuccess = (tokenData) => {
+    setToken(tokenData.access_token);
+    setUser(tokenData.user);
+    localStorage.setItem('token', tokenData.access_token);
+  };
+
+  const handleSignOut = () => {
+    localStorage.removeItem('token');
+    setToken(null);
+    setUser(null);
   };
 
   if (loading) {
@@ -66,25 +63,67 @@ function App() {
     );
   }
 
-  if (!session) {
-    return <AuthComponent />;
+  if (!user) {
+    return <AuthComponent onAuthSuccess={handleAuthSuccess} />;
   }
 
   return (
     <div className="min-h-screen bg-gray-50">
-      <Header user={user} onSignOut={() => supabase.auth.signOut()} />
+      <Header user={user} onSignOut={handleSignOut} />
       
       {user?.role === 'admin' ? (
-        <AdminDashboard session={session} />
+        <AdminDashboard token={token} />
       ) : (
-        <EmployeeDashboard session={session} user={user} />
+        <EmployeeDashboard token={token} user={user} />
       )}
     </div>
   );
 }
 
 // Auth Component
-function AuthComponent() {
+function AuthComponent({ onAuthSuccess }) {
+  const [isLogin, setIsLogin] = useState(true);
+  const [formData, setFormData] = useState({
+    email: '',
+    password: '',
+    name: ''
+  });
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState('');
+
+  const handleSubmit = async (e) => {
+    e.preventDefault();
+    setLoading(true);
+    setError('');
+
+    try {
+      const endpoint = isLogin ? '/api/auth/login' : '/api/auth/signup';
+      const payload = isLogin 
+        ? { email: formData.email, password: formData.password }
+        : { email: formData.email, password: formData.password, name: formData.name };
+
+      const response = await fetch(`${API_URL}${endpoint}`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify(payload),
+      });
+
+      if (response.ok) {
+        const data = await response.json();
+        onAuthSuccess(data);
+      } else {
+        const errorData = await response.json();
+        setError(errorData.detail || 'Authentication failed');
+      }
+    } catch (error) {
+      console.error('Auth error:', error);
+      setError('Network error. Please try again.');
+    }
+    setLoading(false);
+  };
+
   return (
     <div className="min-h-screen flex items-center justify-center bg-gray-50 py-12 px-4 sm:px-6 lg:px-8">
       <div className="max-w-md w-full space-y-8">
@@ -93,22 +132,74 @@ function AuthComponent() {
             Employee Attendance System
           </h2>
           <p className="mt-2 text-center text-sm text-gray-600">
-            Sign in to track your attendance
+            {isLogin ? 'Sign in to track your attendance' : 'Create your account'}
           </p>
         </div>
         
         <div className="bg-white py-8 px-6 shadow rounded-lg">
-          <Auth
-            supabaseClient={supabase}
-            appearance={{ 
-              theme: ThemeSupa,
-              style: {
-                button: { background: '#3B82F6', color: 'white' },
-                anchor: { color: '#3B82F6' }
-              }
-            }}
-            providers={[]}
-          />
+          {error && (
+            <div className="mb-4 bg-red-100 border border-red-400 text-red-700 px-4 py-3 rounded">
+              {error}
+            </div>
+          )}
+          
+          <form onSubmit={handleSubmit} className="space-y-4">
+            {!isLogin && (
+              <div>
+                <label className="form-label">Full Name</label>
+                <input
+                  type="text"
+                  required={!isLogin}
+                  value={formData.name}
+                  onChange={(e) => setFormData({ ...formData, name: e.target.value })}
+                  className="form-input"
+                  placeholder="Your full name"
+                />
+              </div>
+            )}
+            
+            <div>
+              <label className="form-label">Email Address</label>
+              <input
+                type="email"
+                required
+                value={formData.email}
+                onChange={(e) => setFormData({ ...formData, email: e.target.value })}
+                className="form-input"
+                placeholder="Your email address"
+              />
+            </div>
+            
+            <div>
+              <label className="form-label">Password</label>
+              <input
+                type="password"
+                required
+                value={formData.password}
+                onChange={(e) => setFormData({ ...formData, password: e.target.value })}
+                className="form-input"
+                placeholder="Your password"
+                minLength="6"
+              />
+            </div>
+            
+            <button
+              type="submit"
+              disabled={loading}
+              className="w-full flex justify-center py-2 px-4 border border-transparent rounded-md shadow-sm text-sm font-medium text-white bg-blue-600 hover:bg-blue-700 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-blue-500 disabled:bg-gray-400"
+            >
+              {loading ? 'Processing...' : (isLogin ? 'Sign In' : 'Sign Up')}
+            </button>
+          </form>
+          
+          <div className="mt-4 text-center">
+            <button
+              onClick={() => setIsLogin(!isLogin)}
+              className="text-blue-600 hover:text-blue-500 text-sm"
+            >
+              {isLogin ? "Don't have an account? Sign up" : "Already have an account? Sign in"}
+            </button>
+          </div>
         </div>
       </div>
     </div>
@@ -154,7 +245,7 @@ function Header({ user, onSignOut }) {
 }
 
 // Employee Dashboard
-function EmployeeDashboard({ session, user }) {
+function EmployeeDashboard({ token, user }) {
   const [status, setStatus] = useState(null);
   const [records, setRecords] = useState([]);
   const [loading, setLoading] = useState(false);
@@ -168,7 +259,7 @@ function EmployeeDashboard({ session, user }) {
     try {
       const response = await fetch(`${API_URL}/api/attendance/status`, {
         headers: {
-          'Authorization': `Bearer ${session.access_token}`,
+          'Authorization': `Bearer ${token}`,
         },
       });
       if (response.ok) {
@@ -184,7 +275,7 @@ function EmployeeDashboard({ session, user }) {
     try {
       const response = await fetch(`${API_URL}/api/attendance/my-records`, {
         headers: {
-          'Authorization': `Bearer ${session.access_token}`,
+          'Authorization': `Bearer ${token}`,
         },
       });
       if (response.ok) {
@@ -202,7 +293,7 @@ function EmployeeDashboard({ session, user }) {
       const response = await fetch(`${API_URL}/api/check-in`, {
         method: 'POST',
         headers: {
-          'Authorization': `Bearer ${session.access_token}`,
+          'Authorization': `Bearer ${token}`,
         },
       });
       
@@ -227,7 +318,7 @@ function EmployeeDashboard({ session, user }) {
       const response = await fetch(`${API_URL}/api/check-out`, {
         method: 'POST',
         headers: {
-          'Authorization': `Bearer ${session.access_token}`,
+          'Authorization': `Bearer ${token}`,
         },
       });
       
@@ -362,7 +453,7 @@ function EmployeeDashboard({ session, user }) {
 }
 
 // Admin Dashboard
-function AdminDashboard({ session }) {
+function AdminDashboard({ token }) {
   const [stats, setStats] = useState(null);
   const [employees, setEmployees] = useState([]);
   const [attendance, setAttendance] = useState([]);
@@ -380,7 +471,7 @@ function AdminDashboard({ session }) {
     try {
       const response = await fetch(`${API_URL}/api/admin/dashboard`, {
         headers: {
-          'Authorization': `Bearer ${session.access_token}`,
+          'Authorization': `Bearer ${token}`,
         },
       });
       if (response.ok) {
@@ -396,7 +487,7 @@ function AdminDashboard({ session }) {
     try {
       const response = await fetch(`${API_URL}/api/admin/employees`, {
         headers: {
-          'Authorization': `Bearer ${session.access_token}`,
+          'Authorization': `Bearer ${token}`,
         },
       });
       if (response.ok) {
@@ -416,7 +507,7 @@ function AdminDashboard({ session }) {
         
       const response = await fetch(url, {
         headers: {
-          'Authorization': `Bearer ${session.access_token}`,
+          'Authorization': `Bearer ${token}`,
         },
       });
       if (response.ok) {
@@ -435,7 +526,7 @@ function AdminDashboard({ session }) {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'Authorization': `Bearer ${session.access_token}`,
+          'Authorization': `Bearer ${token}`,
         },
         body: JSON.stringify(newEmployee),
       });
@@ -462,7 +553,7 @@ function AdminDashboard({ session }) {
         
       const response = await fetch(url, {
         headers: {
-          'Authorization': `Bearer ${session.access_token}`,
+          'Authorization': `Bearer ${token}`,
         },
       });
       
